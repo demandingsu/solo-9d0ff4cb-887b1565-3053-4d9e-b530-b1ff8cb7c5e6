@@ -1,0 +1,9 @@
+.git
+.gitignore
+**__pycache__/
+*.py[cod]
+.pytest_cache/
+demo-output/
+data/*
+!data/.gitkeep
+*.tmp

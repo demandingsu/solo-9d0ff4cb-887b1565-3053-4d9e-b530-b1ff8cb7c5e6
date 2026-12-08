@@ -1,0 +1,28 @@
+services:
+  api:
+    build:
+      context: .
+      target: runtime
+    image: scan-zip-recovery:1.0.0
+    container_name: scan-zip-recovery
+    ports:
+      - "8000:8000"
+    environment:
+      RECOVERY_DATA_DIR: /app/data
+      SAMPLES_DIR: /app/samples
+    volumes:
+      # 任务目录（原包副本、recovered.zip、result.json）持久化到宿主机 ./data
+      - ./data:/app/data
+    restart: unless-stopped
+
+  # 一次性自测：docker compose --profile test run --rm selftest
+  selftest:
+    build:
+      context: .
+      target: test
+    image: scan-zip-recovery:test
+    container_name: scan-zip-recovery-selftest
+    profiles: ["test"]
+    volumes:
+      - ./data:/app/data
+    command: ["python", "scripts/selftest.py"]

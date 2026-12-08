@@ -1,0 +1,36 @@
+{
+  "good_scan.zip": [
+    "page_001.png",
+    "page_002.png",
+    "page_003.png",
+    "page_004.png",
+    "page_005.png",
+    "page_006.png"
+  ],
+  "truncated_scan.zip": [
+    "page_001.png",
+    "page_002.png",
+    "page_003.png",
+    "page_004.png",
+    "page_005.png",
+    "page_006.png"
+  ],
+  "duplicate_names.zip": [
+    "page_001.png",
+    "page_002.png",
+    "page_003.png",
+    "page_004.png"
+  ],
+  "bad_crc.zip": [
+    "page_001.png",
+    "page_002.png",
+    "page_003.png",
+    "page_004.png"
+  ],
+  "no_central_dir.zip": [
+    "page_001.png",
+    "page_002.png",
+    "page_003.png",
+    "page_004.png"
+  ]
+}
