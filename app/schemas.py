@@ -112,3 +112,43 @@ class RecoverResponse(BaseModel):
     rescan_list: list[RescanItem]
     download_url: str = Field(description="完整结果新 ZIP 的下载地址")
     summary: Summary
+    volume: Optional[str] = Field(
+        default=None,
+        description="任务临时包所在的临时卷名（vol_a/vol_b）；迁移后以"
+                    " /api/volumes 的 jobs 映射为准")
+
+
+class VolumeState(BaseModel):
+    name: str = Field(description="临时卷名：vol_a / vol_b")
+    root: str = Field(description="卷在容器内的挂载路径")
+    state: str = Field(description="active=承接新任务；draining=排空旧卷；"
+                                   "standby=备用；offline=已模拟卸载不可访问")
+    active: bool
+    draining: bool
+    offline: bool
+    open_files: int = Field(description="本服务当前在该卷上持有的打开文件句柄数")
+    active_jobs: list[str] = Field(description="该卷上仍在处理的在途任务 id")
+    unmountable: Optional[bool] = Field(
+        default=None,
+        description="是否可安全卸载：非 active、零句柄、零在途任务、无残留任务目录")
+    job_dirs: Optional[list[str]] = Field(
+        default=None, description="卷上当前残留的任务目录（空列表=本服务文件已清空）")
+
+
+class VolumeSnapshot(BaseModel):
+    active_volume: str = Field(description="当前承接新任务的临时卷")
+    volumes: list[VolumeState]
+    jobs: dict[str, str] = Field(
+        description="job_id -> 产物所在卷名（迁移后指向接管卷）")
+    events: list[dict] = Field(
+        default_factory=list,
+        description="最近的文件活动事件（打开/关闭/临时包清理/迁移/切卷）")
+
+
+class SwitchVolumeRequest(BaseModel):
+    volume: str = Field(description="目标临时卷名：vol_a 或 vol_b")
+
+
+class GateState(BaseModel):
+    phases: dict
+    note: str = ""

@@ -18,6 +18,8 @@ import resource
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -574,6 +576,276 @@ def run_memory_scaling(tmp: Path) -> None:
           "MiB < 48 MiB（内存不随单页大小线性增长）")
 
 
+# ---------------------------------------------------------------------------
+# 双临时卷热切换（卷管理器 + 暂停门控 + HTTP 端到端）
+# ---------------------------------------------------------------------------
+
+def run_volume_tests(samples_dir: Path, tmp: Path) -> None:
+    section("7. 双临时卷热切换 / 可卸载判定 / 在途任务不重传")
+    import threading
+
+    vol_a = tmp / "vol_a"
+    vol_b = tmp / "vol_b"
+    vol_a.mkdir(parents=True, exist_ok=True)
+    vol_b.mkdir(parents=True, exist_ok=True)
+
+    os.environ["RECOVERY_VOL_A"] = str(vol_a)
+    os.environ["RECOVERY_VOL_B"] = str(vol_b)
+    os.environ["SAMPLES_DIR"] = str(samples_dir)
+
+    import importlib
+    import app.main as main_mod
+    importlib.reload(main_mod)  # 用本测试的卷目录重建进程内状态机
+    from fastapi.testclient import TestClient
+    client = TestClient(main_mod.app)
+    vm = main_mod.volume_manager
+    gate = main_mod.pause_gate
+    gate.resume_all()
+
+    snap = vm.snapshot()
+    check(snap["active_volume"] == "vol_a", "初始活动卷为 vol_a")
+    check([v["name"] for v in snap["volumes"]] == ["vol_a", "vol_b"],
+          "两个临时卷均已登记")
+
+    # 7.1 负例：目标卷只读 -> 切换 409，当前卷保持活动并继续接单
+    os.chmod(vol_b, 0o500)
+    try:
+        r = client.post("/api/volumes/switch", json={"volume": "vol_b"})
+        check(r.status_code == 409,
+              f"只读目标卷切换被拒 409（实际 {r.status_code}）")
+        check(vm.snapshot()["active_volume"] == "vol_a",
+              "切换失败后活动卷仍为 vol_a，继续在当前卷接单")
+        with open(samples_dir / "good_scan.zip", "rb") as f:
+            r = client.post(
+                "/api/recover",
+                files={"file": ("good_scan.zip", f, "application/zip")},
+                data={"expected_pages": json.dumps(PAGE_NAMES)})
+        check(r.status_code == 200 and r.json()["volume"] == "vol_a",
+              "只读卷报错后当前卷仍成功接单")
+    finally:
+        os.chmod(vol_b, 0o755)
+
+    # 7.2 未知卷名 -> 400
+    r = client.post("/api/volumes/switch", json={"volume": "vol_c"})
+    check(r.status_code == 400, "未知卷名切换 -> 400")
+
+    # 7.3 暂停 pack_start，提交 128 MiB Stored 在途大包，放行前切卷
+    client.post("/api/test/gate/pause?phase=pack_start")
+    big_zip = tmp / "big128.zip"
+    with StreamingZipWriter(big_zip) as writer:
+        with writer.entry("big_page.bin") as sink:
+            pattern = b"0123456789ABCDEF" * (1024 * 1024 // 16)
+            for _ in range(128):
+                sink.write(pattern)
+    with zipfile.ZipFile(big_zip) as zf:
+        big_crc = f"{zf.getinfo('big_page.bin').CRC:08x}"
+    check(big_zip.stat().st_size >= 128 * 1024 * 1024,
+          "128 MiB Stored 夹具包生成")
+
+    holder: dict = {}
+
+    def submit_big() -> None:
+        with open(big_zip, "rb") as f:
+            holder["resp"] = client.post(
+                "/api/recover",
+                files={"file": ("big128.zip", f, "application/zip")},
+                data={"expected_pages": json.dumps(["big_page.bin"])},
+                headers={"X-Gate-Phase": "pack_start"})
+
+    t_big = threading.Thread(target=submit_big, daemon=True)
+    t_big.start()
+
+    def wait_jobs() -> dict | None:
+        g = client.get("/api/test/gate").json()
+        snap = vm.snapshot()
+        has_job = any(v["active_jobs"] for v in snap["volumes"])
+        # 两个条件同时满足才认为大包稳定停在检查点（避免可见性竞态）
+        if has_job and g["phases"]["pack_start"]["waiters"] > 0:
+            return snap
+        return None
+
+    deadline = time.time() + 120
+    paused_snap = None
+    while time.time() < deadline:
+        paused_snap = wait_jobs()
+        if paused_snap:
+            break
+        time.sleep(0.2)
+    check(paused_snap is not None, "大包到达 pack_start 检查点并暂停")
+    big_job = next(
+        j for v in paused_snap["volumes"] for j in v["active_jobs"])
+    old_vol = next(v for v in paused_snap["volumes"]
+                   if big_job in v["active_jobs"])
+    check(old_vol["name"] == "vol_a", "在途大包登记在旧卷 vol_a")
+
+    pid0 = client.get("/healthz").json()["pid"]
+    r = client.post("/api/volumes/switch", json={"volume": "vol_b"})
+    check(r.status_code == 200, "放行前切换到 vol_b 成功")
+    sw = r.json()
+    check(sw["active_volume"] == "vol_b", "活动卷已切换为 vol_b")
+    old_state = next(v for v in sw["volumes"] if v["name"] == "vol_a")
+    check(old_state["draining"] is True
+          and big_job in old_state["active_jobs"]
+          and old_state["unmountable"] is False,
+          "旧卷 draining 且在途大包未迁移、暂不可卸载")
+    check(client.get("/healthz").json()["pid"] == pid0,
+          "切卷后服务 PID 不变")
+
+    # 7.4 新卷上完成 1 MiB 小包：新任务只写新卷
+    small_zip = tmp / "small1.zip"
+    with StreamingZipWriter(small_zip) as writer:
+        with writer.entry("small_page.bin") as sink:
+            sink.write(b"0123456789ABCDEF" * (1024 * 1024 // 16))
+    with open(small_zip, "rb") as f:
+        r = client.post(
+            "/api/recover",
+            files={"file": ("small1.zip", f, "application/zip")},
+            data={"expected_pages": json.dumps(["small_page.bin"])})
+    check(r.status_code == 200 and r.json()["volume"] == "vol_b",
+          "新卷上 1 MiB 包处理成功且归属 vol_b")
+    small_job = r.json()["job_id"]
+    snap_now = vm.snapshot()
+    a_now = next(v for v in snap_now["volumes"] if v["name"] == "vol_a")
+    b_now = next(v for v in snap_now["volumes"] if v["name"] == "vol_b")
+    check(small_job in (b_now["job_dirs"] or [])
+          and small_job not in (a_now["job_dirs"] or []),
+          "新任务临时包只写新卷，旧卷无该任务目录")
+
+    # 7.5 放行大包：在途任务无需重传，跑完后旧卷排空、可卸载
+    client.post("/api/test/gate/resume?phase=pack_start")
+    t_big.join(timeout=300)
+    big_resp = holder["resp"]
+    check(big_resp.status_code == 200
+          and big_resp.json()["summary"]["recovered"] == 1
+          and big_resp.json()["volume"] == "vol_a",
+          "大包放行后一次跑完（无重传），归属仍为旧卷 vol_a")
+
+    deadline = time.time() + 60
+    final_snap = None
+    while time.time() < deadline:
+        final_snap = client.get("/api/volumes").json()
+        old = next(v for v in final_snap["volumes"]
+                   if v["name"] == "vol_a")
+        if old["unmountable"]:
+            break
+        time.sleep(0.3)
+    old = next(v for v in final_snap["volumes"] if v["name"] == "vol_a")
+    check(old["unmountable"] is True, "旧卷最终报告 unmountable=true")
+    check(old["open_files"] == 0 and old["active_jobs"] == []
+          and old["job_dirs"] == [],
+          "可卸载时旧卷零句柄、零在途、无残留任务目录（临时包已清理）")
+    check(final_snap["jobs"].get(big_job) == "vol_b"
+          and final_snap["jobs"].get(small_job) == "vol_b",
+          "两个任务的产物归属都已迁到新卷 vol_b")
+    check(not (vol_a / ".scan-recovery" / "jobs").exists()
+          or not any((vol_a / ".scan-recovery" / "jobs").iterdir()),
+          "旧卷 jobs 目录物理上已清空")
+
+    # 7.6 模拟旧卷离线后，两个原链接仍能下载字节一致的完整结果
+    r = client.post("/api/test/volumes/vol_a/offline")
+    check(r.status_code == 200, "旧卷离线注入成功")
+    for job_id, entry, crc in (
+        (big_job, "big_page.bin", big_crc),
+        (small_job, "small_page.bin", None),
+    ):
+        r = client.get(f"/downloads/{job_id}/recovered.zip")
+        check(r.status_code == 200 and r.content[:2] == b"PK",
+              f"离线后任务 {job_id[:8]} 原链接仍可下载")
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            check(zf.testzip() is None and zf.namelist() == [entry],
+                  f"离线后任务 {job_id[:8]} 结果 ZIP 完整")
+            if crc:
+                check(f"{zf.getinfo(entry).CRC:08x}" == crc,
+                      "离线后下载的 128 MiB 页 CRC 与夹具包一致")
+        r2 = client.get(f"/api/jobs/{job_id}")
+        check(r2.status_code == 200 and r2.json()["job_id"] == job_id,
+              f"离线后任务 {job_id[:8]} 报告链接仍可取回")
+
+    # 7.7 离线卷切换必须 409；恢复在线后可切回
+    r = client.post("/api/volumes/switch", json={"volume": "vol_a"})
+    check(r.status_code == 409 and vm.snapshot()["active_volume"] == "vol_b",
+          "向离线卷切换返回 409 且活动卷不变")
+    r = client.post("/api/test/volumes/vol_a/online")
+    check(r.status_code == 200, "卷恢复在线")
+    r = client.post("/api/volumes/switch", json={"volume": "vol_a"})
+    check(r.status_code == 200 and vm.snapshot()["active_volume"] == "vol_a",
+          "恢复在线后可正常切回 vol_a")
+    check(client.get("/healthz").json()["pid"] == pid0,
+          "全过程服务 PID 保持不变")
+
+    # 7.8 文件活动事件审计
+    events = vm.events()
+    actions = {e["action"] for e in events}
+    check({"volume.switch", "temp.delete", "migrate.begin",
+           "migrate.complete", "file.open", "file.close"} <= actions,
+          f"文件活动事件完整记录（实际动作集合 {sorted(actions)}）")
+    opens = sum(1 for e in events if e["action"] == "file.open")
+    closes = sum(1 for e in events if e["action"] == "file.close")
+    check(opens == closes, f"打开/关闭事件配平（{opens} vs {closes}）")
+
+    # 7.9 门控默认放行：不带 X-Gate-Phase 的任务不受影响
+    gate.resume_all()
+    with open(samples_dir / "good_scan.zip", "rb") as f:
+        r = client.post(
+            "/api/recover",
+            files={"file": ("good_scan.zip", f, "application/zip")},
+            data={"expected_pages": json.dumps(PAGE_NAMES)})
+    check(r.status_code == 200 and r.json()["summary"]["recovered"] == 6,
+          "门控恢复放行后普通任务即时完成")
+
+    # 7.10 重启持久化：新 VolumeManager 指向同一对卷，应恢复活动卷与归属
+    from app.volume_manager import VolumeManager
+    persisted_job = small_job
+    # 不假设物理卷（7.7 切回 vol_a 后任务可能已排空迁移），按归属表取实际位置
+    persisted_dir = vm.job_dir(persisted_job)
+    persisted_bytes = (persisted_dir / "recovered.zip").read_bytes()
+    vm2 = VolumeManager({"vol_a": vol_a, "vol_b": vol_b})
+    snap2 = vm2.snapshot()
+    check(snap2["active_volume"] == "vol_a",
+          "重启后按最新状态文件恢复活动卷（当前为切回后的 vol_a）")
+    check(snap2["jobs"].get(persisted_job) is not None,
+          "重启后从任务目录扫描恢复 job->卷 归属表")
+    restored_dir = vm2.job_dir(persisted_job)
+    check(restored_dir is not None
+          and (restored_dir / "recovered.zip").read_bytes() == persisted_bytes,
+          "重启后既有任务的结果 ZIP 仍可按原 job_id 取回且字节一致")
+    # 再次模拟“切到 vol_b 后重启”：活动卷必须保持 vol_b（检修卷不重新接单）
+    vm2.switch("vol_b")
+    vm3 = VolumeManager({"vol_a": vol_a, "vol_b": vol_b})
+    check(vm3.snapshot()["active_volume"] == "vol_b",
+          "切卷后重启：活动卷持久保持为新卷 vol_b")
+    check((vm3.job_dir(persisted_job) / "recovered.zip").read_bytes()
+          == persisted_bytes,
+          "切卷后重启：迁移到新卷的结果仍可原链接取回、字节一致")
+
+    # 7.11 下载进行中的任务不参与排空；释放读取引用后才迁移（竞态防护）
+    # 用独立管理器确定性构造“任务已完成、停在备用卷等待排空”的场景，
+    # 避免 switch 内部立即排空带来的时序干扰。
+    vm4 = VolumeManager({"vol_a": vol_a, "vol_b": vol_b})
+    if vm4.snapshot()["active_volume"] != "vol_a":
+        vm4.switch("vol_a")  # 确保 vol_a 为活动卷、vol_b 为待排空侧
+    drain_job = uuid.uuid4().hex
+    drain_bytes = b"drain-race-guard-" * 100
+    b_job_dir = vol_b / ".scan-recovery" / "jobs" / drain_job
+    b_job_dir.mkdir(parents=True, exist_ok=True)
+    (b_job_dir / "recovered.zip").write_bytes(drain_bytes)
+    with vm4.lock:
+        vm4._job_registry[drain_job] = "vol_b"
+    check(vm4.job_volume(drain_job).name == "vol_b",
+          "构造：待排空任务物理位于备用卷 vol_b")
+    reader_vol = vm4.acquire_reader(drain_job)
+    vm4.drain_idle()  # 有读取引用：不应迁移
+    check(vm4.job_volume(drain_job).name == "vol_b"
+          and (reader_vol.jobs_dir / drain_job).is_dir(),
+          "下载进行中：排空跳过该任务，源目录保留")
+    vm4.release_reader(drain_job)
+    vm4.drain_idle()  # 读取结束：本次排空应迁移
+    check(vm4.job_volume(drain_job).name == "vol_a"
+          and (vm4.job_dir(drain_job) / "recovered.zip").read_bytes()
+          == drain_bytes,
+          "读取释放后：任务迁移到活动卷且结果字节一致")
+
+
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--memory-probe":
         return memory_probe(int(sys.argv[2]),
@@ -587,6 +859,7 @@ def main() -> int:
     run_http_tests(samples_dir, tmp)
     run_repo_samples_check()
     run_memory_scaling(tmp)
+    run_volume_tests(samples_dir, tmp)
 
     section(f"自测结果：{CHECKS - len(FAILURES)}/{CHECKS} 项通过")
     if FAILURES:

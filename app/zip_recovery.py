@@ -43,7 +43,7 @@ import re
 import struct
 import zlib
 from contextlib import contextmanager
-from typing import BinaryIO, Iterator, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 # ---- ZIP 常量 ---------------------------------------------------------------
 
@@ -877,10 +877,15 @@ def decide_expected(report: ScanReport,
 def recover_package(input_path: str | os.PathLike[str],
                     expected_pages,
                     output_zip_path: str | os.PathLike[str],
-                    chunk_size: int = DEFAULT_CHUNK_SIZE) -> dict:
+                    chunk_size: int = DEFAULT_CHUNK_SIZE,
+                    gate_callback: Optional[Callable[[str], None]] = None) -> dict:
     """完整恢复流程：扫描 -> 决策 -> 写新 ZIP -> 返回可序列化报告。
 
     ``expected_pages`` 可以是字符串列表（原始表单值）或已规范化的列表。
+
+    ``gate_callback`` 为可选的检查点回调，在“扫描核验完成、输出临时包
+    即将创建”之前以阶段名 ``"pack_start"`` 调用一次；用于在途任务暂停/
+    切卷演练，生产路径不传即无任何额外行为。
     """
     expected = normalize_expected_pages(expected_pages)
     report = scan_archive(input_path, chunk_size)
@@ -918,6 +923,9 @@ def recover_package(input_path: str | os.PathLike[str],
                 "message": d["message"],
                 "occurrences": d["occurrences"],
             })
+
+    if gate_callback is not None:
+        gate_callback("pack_start")
 
     if build_items:
         build_recovered_zip(input_path, build_items, output_zip_path,

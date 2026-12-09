@@ -3,5 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 demo-output/
+demo-output-sh/
+demo-volume/
 data/*
 !data/.gitkeep

@@ -3,15 +3,21 @@ services:
     build:
       context: .
       target: runtime
-    image: scan-zip-recovery:1.0.0
+    image: scan-zip-recovery:1.1.0
     container_name: scan-zip-recovery
     ports:
       - "8000:8000"
     environment:
+      # 单 worker 下进程内双卷状态机；两个挂载点分别对应两块临时盘
+      RECOVERY_VOL_A: /mnt/vol_a
+      RECOVERY_VOL_B: /mnt/vol_b
       RECOVERY_DATA_DIR: /app/data
       SAMPLES_DIR: /app/samples
     volumes:
-      # 任务目录（原包副本、recovered.zip、result.json）持久化到宿主机 ./data
+      # 出包临时卷 A/B：分别由独立命名卷承载，可单独卸载/检修
+      - scan_vol_a:/mnt/vol_a
+      - scan_vol_b:/mnt/vol_b
+      # 任务状态文件与旧版单卷回退目录持久化到宿主机 ./data
       - ./data:/app/data
     restart: unless-stopped
 
@@ -23,6 +29,13 @@ services:
     image: scan-zip-recovery:test
     container_name: scan-zip-recovery-selftest
     profiles: ["test"]
+    environment:
+      RECOVERY_VOL_A: /tmp/selftest-vol-a
+      RECOVERY_VOL_B: /tmp/selftest-vol-b
     volumes:
       - ./data:/app/data
     command: ["python", "scripts/selftest.py"]
+
+volumes:
+  scan_vol_a:
+  scan_vol_b:
